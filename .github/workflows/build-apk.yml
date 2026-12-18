@@ -51,11 +51,20 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
-      - name: Ensure gradlew is executable
-        run: chmod +x gradlew
-
-      - name: Setup Gradle cache
+      - name: Setup Gradle 9.3.1 and cache
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.3.1"
+          validate-wrappers: false
+
+      - name: Select Gradle command
+        run: |
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
 
       - name: Ensure debug.keystore exists
         run: |
@@ -87,11 +96,11 @@ jobs:
 
       - name: Run unit tests (optional)
         if: ${{ inputs.run_tests == true }}
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+        run: $GRADLE_CMD :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Debug APK
         run: |
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          $GRADLE_CMD :app:assembleDebug --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/VarantRadar-debug.apk
 
       - name: Upload Debug APK artifact
@@ -114,7 +123,7 @@ jobs:
             exit 1
           fi
           echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks
-          KEYSTORE_PATH="$PWD/my-upload-key.jks" ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          KEYSTORE_PATH="$PWD/my-upload-key.jks" $GRADLE_CMD :app:assembleRelease --no-daemon --stacktrace
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/VarantRadar-release.apk
           rm -f my-upload-key.jks
 
