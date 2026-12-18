@@ -23,11 +23,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -54,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.model.AlertEvent
 import com.example.domain.model.AlertType
 import com.example.domain.model.UserSettings
+import com.example.domain.util.BistMarketHours
 import com.example.notifications.OpportunityNotificationManager
 import com.example.ui.theme.LocalFinanceColors
 import com.example.ui.theme.MonoFontFamily
@@ -92,16 +96,48 @@ fun AlertsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Text(
-                text = "Fırsat & Ani Şok Bildirimleri",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Text(
-                text = "Yüksek alım puanı veya ±%${String.format("%.1f", settings.shockThresholdPct)} ani düşüş/yükseliş gerçekleştiğinde anlık bildirim alırsınız.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            val isMarketOpen = remember { BistMarketHours.isMarketOpen() }
+            val sessionLabel = remember { BistMarketHours.statusLabel() }
+            val sessionColor = if (isMarketOpen) fc.bullish else fc.neutral
+            val sessionBg = if (isMarketOpen) fc.bullishContainer else fc.neutralContainer
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Akıllı Fırsat Bildirimleri",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = "Sadece BIST seans saatlerinde ve kritik hareketlerde (AI önem filtresiyle) bildirim gönderilir.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    color = sessionBg,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, sessionColor.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Schedule,
+                            contentDescription = null,
+                            tint = sessionColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = sessionLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = sessionColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
         }
 
         if (!hasPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -253,8 +289,48 @@ fun AlertsScreen(
                     }
 
                     SettingSwitchRow(
+                        title = "Sadece BIST Seans Saatlerinde",
+                        subtitle = "Hafta içi 10:00–18:10 TRT dışında (gece / hafta sonu / tatil) bildirim göndermez",
+                        checked = settings.onlyDuringMarketHours,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(onlyDuringMarketHours = enabled) }
+                        }
+                    )
+
+                    SettingSwitchRow(
+                        title = "Yapay Zeka (AI) Önem Filtresi",
+                        subtitle = "Sıradan hareketleri eler; yalnızca yüksek hacimli ve kritik gelişmeleri onaylar",
+                        checked = settings.aiFilterEnabled,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(aiFilterEnabled = enabled) }
+                        }
+                    )
+
+                    Text(
+                        text = "Tek Taramada Maksimum Bildirim (${settings.maxAlertsPerCycle})",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(1, 2, 3).forEach { count ->
+                            FilterChip(
+                                selected = settings.maxAlertsPerCycle == count,
+                                onClick = {
+                                    onUpdateSettings { it.copy(maxAlertsPerCycle = count) }
+                                },
+                                label = { Text("Maks. $count", fontFamily = MonoFontFamily) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = fc.accentCyanContainer,
+                                    selectedLabelColor = fc.accentCyan
+                                )
+                            )
+                        }
+                    }
+
+                    SettingSwitchRow(
                         title = "Arka Plan Fırsat Taraması (15 dk)",
-                        subtitle = "Uygulama kapalıyken de BIST varantlı hisseleri tarar",
+                        subtitle = "Uygulama kapalıyken sadece seans açıksa BIST hisselerini tarar",
                         checked = settings.backgroundAlertsEnabled,
                         onCheckedChange = { enabled ->
                             onUpdateSettings { it.copy(backgroundAlertsEnabled = enabled) }
@@ -269,6 +345,30 @@ fun AlertsScreen(
                             onUpdateSettings { it.copy(onlyFavoritesAlerts = onlyFav) }
                         }
                     )
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp).padding(top = 2.dp)
+                            )
+                            Text(
+                                text = "Veri kaynakları: Ücretsiz TradingView + Bigpara + Yahoo Finance (~15 dk borsa gecikmeli). Aynı hisse için 2 saat soğuma süresi uygulanır (%2+ ek şok olmadıkça tekrar bildirmez).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
 
                     OutlinedButton(
                         onClick = {
@@ -404,6 +504,30 @@ fun AlertsScreen(
                                         color = badgeColors.first,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
+                                }
+                                if (alert.isAiVerified) {
+                                    Surface(
+                                        color = fc.accentCyanContainer,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.AutoAwesome,
+                                                contentDescription = "Yapay zeka onaylı",
+                                                tint = fc.accentCyan,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                            Text(
+                                                text = "AI",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                                color = fc.accentCyan
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Text(

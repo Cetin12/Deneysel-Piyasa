@@ -207,15 +207,25 @@ data class AlertEvent(
     val triggerReason: String,
     val alertType: AlertType = AlertType.OPPORTUNITY_SCORE,
     val timestampMillis: Long,
-    val isRead: Boolean = false
+    val isRead: Boolean = false,
+    val isAiVerified: Boolean = false
+)
+
+data class AlertCooldownEntry(
+    val lastSentMillis: Long,
+    val lastPrice: Double,
+    val lastChangePct: Double
 )
 
 data class UserSettings(
     val notificationsEnabled: Boolean = true,
-    val minOpportunityScore: Int = 75,
+    val minOpportunityScore: Int = 78,
     val shockAlertsEnabled: Boolean = true,
     val shockThresholdPct: Double = 3.5,
     val autoPollSeconds: Int = 10,
     val backgroundAlertsEnabled: Boolean = true,
-    val onlyFavoritesAlerts: Boolean = false
+    val onlyFavoritesAlerts: Boolean = false,
+    val onlyDuringMarketHours: Boolean = true,
+    val aiFilterEnabled: Boolean = true,
+    val maxAlertsPerCycle: Int = 2
 )

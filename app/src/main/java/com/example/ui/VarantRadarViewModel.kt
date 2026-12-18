@@ -22,6 +22,7 @@ import com.example.domain.model.StockAnalysis
 import com.example.domain.model.StockSector
 import com.example.domain.model.TimeFrame
 import com.example.domain.model.UserSettings
+import com.example.domain.util.BistMarketHours
 import com.example.notifications.OpportunityCheckWorker
 import com.example.notifications.OpportunityNotificationManager
 import kotlinx.coroutines.Job
@@ -152,6 +153,7 @@ class VarantRadarViewModel(application: Application) : AndroidViewModel(applicat
     private var marketAiJob: Job? = null
     private var allocationAiJob: Job? = null
     private val stockAiJobs = mutableMapOf<String, Job>()
+    private var lastAlertEvalMillis: Long = 0L
 
     init {
         OpportunityNotificationManager.ensureChannel(appContext)
@@ -211,22 +213,37 @@ class VarantRadarViewModel(application: Application) : AndroidViewModel(applicat
                     }
 
                     val settings = userSettings.value
-                    val favs = favoriteSymbols.value
-                    val newAlerts = OpportunityNotificationManager.evaluateAndNotify(
-                        context = appContext,
-                        analyses = result.stocks,
-                        minScore = settings.minOpportunityScore,
-                        shockAlertsEnabled = settings.shockAlertsEnabled,
-                        shockThresholdPct = settings.shockThresholdPct,
-                        notificationsEnabled = settings.notificationsEnabled,
-                        onlyFavorites = settings.onlyFavoritesAlerts,
-                        favorites = favs
-                    )
-                    if (newAlerts.isNotEmpty()) {
-                        prefsRepository.appendAlerts(newAlerts)
+                    val now = System.currentTimeMillis()
+                    val alertWindowOpen = !settings.onlyDuringMarketHours || BistMarketHours.isAlertWindowOpen(now)
+                    // Avoid invoking AI alert filter every 10s; require fresh market tick + >=2 min interval
+                    if (settings.notificationsEnabled &&
+                        alertWindowOpen &&
+                        result.hasFreshTick &&
+                        (now - lastAlertEvalMillis >= 120_000L)
+                    ) {
+                        lastAlertEvalMillis = now
+                        val favs = favoriteSymbols.value
+                        val cooldowns = prefsRepository.getAlertCooldowns()
+                        val dispatch = OpportunityNotificationManager.evaluateAndNotifyWithFilter(
+                            context = appContext,
+                            analyses = result.stocks,
+                            settings = settings,
+                            favorites = favs,
+                            cooldowns = cooldowns,
+                            aiRepository = if (settings.aiFilterEnabled) aiRepository else null,
+                            nowMillis = now
+                        )
+                        if (dispatch.cooldownUpdates.isNotEmpty()) {
+                            prefsRepository.recordAlertCooldowns(dispatch.cooldownUpdates)
+                        }
+                        if (dispatch.events.isNotEmpty()) {
+                            prefsRepository.appendAlerts(dispatch.events)
+                        }
                     }
-                    prefsRepository.updatePaperPortfolio { current ->
-                        PaperTradingEngine.evaluateAndTrade(current, result.stocks)
+                    if (BistMarketHours.isMarketOpen(now)) {
+                        prefsRepository.updatePaperPortfolio { current ->
+                            PaperTradingEngine.evaluateAndTrade(current, result.stocks, now)
+                        }
                     }
                 }
                 is MarketLoadResult.Error -> {
@@ -331,19 +348,17 @@ class VarantRadarViewModel(application: Application) : AndroidViewModel(applicat
         if (stocks.isEmpty()) return
         val topStock = stocks.maxByOrNull { abs(it.changePercent) } ?: stocks.first()
         viewModelScope.launch {
-            val alerts = OpportunityNotificationManager.evaluateAndNotify(
+            val dispatch = OpportunityNotificationManager.evaluateAndNotifyWithFilter(
                 context = appContext,
                 analyses = stocks,
-                minScore = 0,
-                shockAlertsEnabled = true,
-                shockThresholdPct = 0.0,
-                notificationsEnabled = true,
-                onlyFavorites = false,
+                settings = userSettings.value,
                 favorites = favoriteSymbols.value,
+                cooldowns = emptyMap(),
+                aiRepository = null,
                 forceTestSymbol = topStock.info.symbol
             )
-            if (alerts.isNotEmpty()) {
-                prefsRepository.appendAlerts(alerts)
+            if (dispatch.events.isNotEmpty()) {
+                prefsRepository.appendAlerts(dispatch.events)
             }
         }
     }

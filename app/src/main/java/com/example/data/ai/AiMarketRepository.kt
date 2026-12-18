@@ -21,10 +21,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 
 private const val TAG = "AiMarketRepository"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val ALERT_FILTER_TIMEOUT_MS = 12_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -50,6 +52,17 @@ sealed interface AiCommentState {
     data class Streaming(val text: String) : AiCommentState
     data class Success(val text: String) : AiCommentState
     data class Error(val message: String) : AiCommentState
+}
+
+data class AiAlertDecision(
+    val symbol: String,
+    val importance: Int,
+    val reason: String
+)
+
+sealed interface AiAlertFilterResult {
+    data class Filtered(val decisions: List<AiAlertDecision>) : AiAlertFilterResult
+    data object Unavailable : AiAlertFilterResult
 }
 
 class AiMarketRepository {
@@ -360,6 +373,94 @@ class AiMarketRepository {
         } catch (e: Exception) {
             Log.e(TAG, "Stock AI failed for ${stock.info.symbol} (cause=${e.cause?.message})", e)
             emit(AiCommentState.Error(formatErrorMessage(e, "Hisse yapay zeka yorumu alınamadı.")))
+        }
+    }
+
+    /**
+     * Strict Gemini gatekeeper for push notifications.
+     * Returns only genuinely high-conviction/important developments so the user isn't spammed.
+     * If AI decides nothing is urgent enough, returns Filtered(emptyList()).
+     * On timeout/network failure, returns Unavailable so caller can apply a strict fallback.
+     */
+    suspend fun filterImportantAlertsWithAi(
+        candidates: List<StockAnalysis>,
+        maxAlerts: Int,
+        nowIstanbulLabel: String
+    ): AiAlertFilterResult {
+        if (candidates.isEmpty()) return AiAlertFilterResult.Filtered(emptyList())
+
+        val candidateLines = candidates.joinToString("\n") { s ->
+            val sign = if (s.changePercent >= 0) "+" else ""
+            val mr = s.meanReversion
+            val wStr = s.weeklyChangePct?.let { "${if (it >= 0) "+" else ""}${String.format("%.1f", it)}%" } ?: "-"
+            val instr = buildString {
+                if (s.info.hasWarrant) append("Varant")
+                if (s.info.hasWarrant && s.info.hasViopFutures) append("+")
+                if (s.info.hasViopFutures) append("VİOP")
+            }
+            "- ${s.info.symbol} [$instr]: ₺${String.format("%.2f", s.currentPrice)} | Günlük:$sign${String.format("%.2f", s.changePercent)}% | Haftalık:$wStr | Skor:${s.totalScore}/100 | RSI:${String.format("%.1f", s.indicators.latestRsi14)} | Hacim:${String.format("%.2f", s.indicators.volumeRatio)}x | Z-Skor:${String.format("%.2f", mr.zScore)}σ | EMA21Fark:${String.format("%.1f", mr.distanceFromEma21Pct)}% | Sinyal:${mr.signal.shortTag}"
+        }
+
+        val prompt = """
+            Saat: $nowIstanbulLabel
+            Görevin bir bildirim filtresi olmak. Kullanıcı gereksiz/sıradan bildirimlerden rahatsız oluyor.
+            Aşağıdaki aday BIST hisselerini incele ve YALNIZCA gerçekten önemli, olağanüstü hacimli, sert fiyat şoklu veya çok yüksek olasılıklı (önem puanı >= 7/10) en fazla $maxAlerts gelişmeyi seç.
+            Sıradan, zayıf hacimli veya yeterince net olmayan hareketleri ELE. Eğer hiçbiri acil bildirim hak etmiyorsa boş JSON dizisi [] döndür.
+
+            Adaylar:
+            $candidateLines
+
+            SADECE geçerli bir JSON dizisi döndür, başka hiçbir açıklama veya markdown ekleme.
+            Format:
+            [{"symbol":"THYAO","importance":8,"reason":"Tek cümlelik net Türkçe gerekçe (neden şimdi önemli)"}]
+        """.trimIndent()
+
+        return try {
+            val responseText = withTimeout(ALERT_FILTER_TIMEOUT_MS) {
+                fallbackModel.generateContent(prompt).text.orEmpty()
+            }
+            val parsed = parseAlertDecisions(responseText, maxAlerts)
+            if (parsed != null) {
+                AiAlertFilterResult.Filtered(parsed)
+            } else {
+                Log.w(TAG, "AI alert filter returned unparseable output: ${responseText.take(180)}")
+                AiAlertFilterResult.Unavailable
+            }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) {
+                Log.w(TAG, "AI alert filter timed out")
+                AiAlertFilterResult.Unavailable
+            } else {
+                throw e
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "AI alert filter failed: ${e.message}")
+            AiAlertFilterResult.Unavailable
+        }
+    }
+
+    private fun parseAlertDecisions(rawText: String, maxAlerts: Int): List<AiAlertDecision>? {
+        val start = rawText.indexOf('[')
+        val end = rawText.lastIndexOf(']')
+        if (start == -1 || end == -1 || end < start) return null
+        return try {
+            val arr = JSONArray(rawText.substring(start, end + 1))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val symbol = obj.optString("symbol").trim().uppercase()
+                    val importance = obj.optInt("importance", 0)
+                    val reason = obj.optString("reason").trim()
+                    if (symbol.isNotBlank() && importance >= 7 && reason.isNotBlank()) {
+                        add(AiAlertDecision(symbol = symbol, importance = importance, reason = reason))
+                    }
+                }
+            }
+                .sortedByDescending { it.importance }
+                .distinctBy { it.symbol }
+                .take(maxAlerts.coerceIn(1, 3))
+        } catch (_: Exception) {
+            null
         }
     }
 }

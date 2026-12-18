@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.AlertCooldownEntry
 import com.example.domain.model.AlertEvent
 import com.example.domain.model.AlertType
 import com.example.domain.model.AutopilotStrategy
@@ -21,6 +22,7 @@ import com.example.domain.model.TradeCloseReason
 import com.example.domain.model.TradeInstrument
 import com.example.domain.model.UserSettings
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,7 +40,11 @@ class PreferencesRepository(private val context: Context) {
         val AUTO_POLL_SECONDS = intPreferencesKey("auto_poll_seconds")
         val BACKGROUND_ALERTS_ENABLED = booleanPreferencesKey("background_alerts_enabled")
         val ONLY_FAVORITES_ALERTS = booleanPreferencesKey("only_favorites_alerts")
+        val ONLY_DURING_MARKET_HOURS = booleanPreferencesKey("only_during_market_hours")
+        val AI_FILTER_ENABLED = booleanPreferencesKey("ai_filter_enabled")
+        val MAX_ALERTS_PER_CYCLE = intPreferencesKey("max_alerts_per_cycle")
         val ALERT_HISTORY_JSON = stringPreferencesKey("alert_history_json")
+        val ALERT_COOLDOWNS_JSON = stringPreferencesKey("alert_cooldowns_json")
         val PAPER_PORTFOLIO_JSON = stringPreferencesKey("paper_portfolio_json")
     }
 
@@ -49,12 +55,15 @@ class PreferencesRepository(private val context: Context) {
     val userSettingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
         UserSettings(
             notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
-            minOpportunityScore = prefs[Keys.MIN_OPPORTUNITY_SCORE] ?: 75,
+            minOpportunityScore = prefs[Keys.MIN_OPPORTUNITY_SCORE] ?: 78,
             shockAlertsEnabled = prefs[Keys.SHOCK_ALERTS_ENABLED] ?: true,
             shockThresholdPct = prefs[Keys.SHOCK_THRESHOLD_PCT] ?: 3.5,
             autoPollSeconds = prefs[Keys.AUTO_POLL_SECONDS] ?: 10,
             backgroundAlertsEnabled = prefs[Keys.BACKGROUND_ALERTS_ENABLED] ?: true,
-            onlyFavoritesAlerts = prefs[Keys.ONLY_FAVORITES_ALERTS] ?: false
+            onlyFavoritesAlerts = prefs[Keys.ONLY_FAVORITES_ALERTS] ?: false,
+            onlyDuringMarketHours = prefs[Keys.ONLY_DURING_MARKET_HOURS] ?: true,
+            aiFilterEnabled = prefs[Keys.AI_FILTER_ENABLED] ?: true,
+            maxAlertsPerCycle = prefs[Keys.MAX_ALERTS_PER_CYCLE] ?: 2
         )
     }
 
@@ -64,6 +73,23 @@ class PreferencesRepository(private val context: Context) {
 
     val paperPortfolioFlow: Flow<PaperPortfolioState> = context.dataStore.data.map { prefs ->
         parsePortfolio(prefs[Keys.PAPER_PORTFOLIO_JSON].orEmpty())
+    }
+
+    suspend fun getAlertCooldowns(): Map<String, AlertCooldownEntry> {
+        val raw = context.dataStore.data.first()[Keys.ALERT_COOLDOWNS_JSON].orEmpty()
+        return parseCooldowns(raw)
+    }
+
+    suspend fun recordAlertCooldowns(updates: Map<String, AlertCooldownEntry>) {
+        if (updates.isEmpty()) return
+        val cutoffMillis = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        context.dataStore.edit { prefs ->
+            val current = parseCooldowns(prefs[Keys.ALERT_COOLDOWNS_JSON].orEmpty())
+                .filterValues { it.lastSentMillis >= cutoffMillis }
+                .toMutableMap()
+            current.putAll(updates)
+            prefs[Keys.ALERT_COOLDOWNS_JSON] = serializeCooldowns(current)
+        }
     }
 
     suspend fun toggleFavorite(symbol: String) {
@@ -81,12 +107,15 @@ class PreferencesRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             val current = UserSettings(
                 notificationsEnabled = prefs[Keys.NOTIFICATIONS_ENABLED] ?: true,
-                minOpportunityScore = prefs[Keys.MIN_OPPORTUNITY_SCORE] ?: 75,
+                minOpportunityScore = prefs[Keys.MIN_OPPORTUNITY_SCORE] ?: 78,
                 shockAlertsEnabled = prefs[Keys.SHOCK_ALERTS_ENABLED] ?: true,
                 shockThresholdPct = prefs[Keys.SHOCK_THRESHOLD_PCT] ?: 3.5,
                 autoPollSeconds = prefs[Keys.AUTO_POLL_SECONDS] ?: 10,
                 backgroundAlertsEnabled = prefs[Keys.BACKGROUND_ALERTS_ENABLED] ?: true,
-                onlyFavoritesAlerts = prefs[Keys.ONLY_FAVORITES_ALERTS] ?: false
+                onlyFavoritesAlerts = prefs[Keys.ONLY_FAVORITES_ALERTS] ?: false,
+                onlyDuringMarketHours = prefs[Keys.ONLY_DURING_MARKET_HOURS] ?: true,
+                aiFilterEnabled = prefs[Keys.AI_FILTER_ENABLED] ?: true,
+                maxAlertsPerCycle = prefs[Keys.MAX_ALERTS_PER_CYCLE] ?: 2
             )
             val next = transform(current)
             prefs[Keys.NOTIFICATIONS_ENABLED] = next.notificationsEnabled
@@ -96,6 +125,9 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.AUTO_POLL_SECONDS] = next.autoPollSeconds
             prefs[Keys.BACKGROUND_ALERTS_ENABLED] = next.backgroundAlertsEnabled
             prefs[Keys.ONLY_FAVORITES_ALERTS] = next.onlyFavoritesAlerts
+            prefs[Keys.ONLY_DURING_MARKET_HOURS] = next.onlyDuringMarketHours
+            prefs[Keys.AI_FILTER_ENABLED] = next.aiFilterEnabled
+            prefs[Keys.MAX_ALERTS_PER_CYCLE] = next.maxAlertsPerCycle.coerceIn(1, 5)
         }
     }
 
@@ -315,7 +347,8 @@ class PreferencesRepository(private val context: Context) {
                             triggerReason = obj.getString("triggerReason"),
                             alertType = alertType,
                             timestampMillis = obj.getLong("timestampMillis"),
-                            isRead = obj.optBoolean("isRead", false)
+                            isRead = obj.optBoolean("isRead", false),
+                            isAiVerified = obj.optBoolean("isAiVerified", false)
                         )
                     )
                 }
@@ -340,9 +373,49 @@ class PreferencesRepository(private val context: Context) {
                 put("alertType", alert.alertType.name)
                 put("timestampMillis", alert.timestampMillis)
                 put("isRead", alert.isRead)
+                put("isAiVerified", alert.isAiVerified)
             }
             array.put(obj)
         }
         return array.toString()
+    }
+
+    private fun parseCooldowns(jsonStr: String): Map<String, AlertCooldownEntry> {
+        if (jsonStr.isBlank()) return emptyMap()
+        return try {
+            val root = JSONObject(jsonStr)
+            buildMap {
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val obj = root.optJSONObject(key) ?: continue
+                    put(
+                        key,
+                        AlertCooldownEntry(
+                            lastSentMillis = obj.optLong("lastSentMillis", 0L),
+                            lastPrice = obj.optDouble("lastPrice", 0.0),
+                            lastChangePct = obj.optDouble("lastChangePct", 0.0)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun serializeCooldowns(cooldowns: Map<String, AlertCooldownEntry>): String {
+        val root = JSONObject()
+        cooldowns.forEach { (key, entry) ->
+            root.put(
+                key,
+                JSONObject().apply {
+                    put("lastSentMillis", entry.lastSentMillis)
+                    put("lastPrice", entry.lastPrice)
+                    put("lastChangePct", entry.lastChangePct)
+                }
+            )
+        }
+        return root.toString()
     }
 }

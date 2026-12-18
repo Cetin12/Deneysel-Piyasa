@@ -8,10 +8,12 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.example.data.ai.AiMarketRepository
 import com.example.data.local.PreferencesRepository
 import com.example.data.repository.MarketLoadResult
 import com.example.data.repository.MarketRepository
 import com.example.domain.analysis.PaperTradingEngine
+import com.example.domain.util.BistMarketHours
 import kotlinx.coroutines.flow.first
 import java.util.concurrent.TimeUnit
 
@@ -27,26 +29,38 @@ class OpportunityCheckWorker(
             return Result.success()
         }
 
+        // Skip network fetches, AI calls, alerts, and autopilot trades when BIST is closed.
+        val now = System.currentTimeMillis()
+        if (settings.onlyDuringMarketHours && !BistMarketHours.isAlertWindowOpen(now)) {
+            return Result.success()
+        }
+
         val favorites = prefsRepo.favoriteSymbolsFlow.first()
+        val cooldowns = prefsRepo.getAlertCooldowns()
         val marketRepo = MarketRepository()
+        val aiRepo = if (settings.aiFilterEnabled) AiMarketRepository() else null
 
         return when (val result = marketRepo.fetchAllWarrantStocks()) {
             is MarketLoadResult.Success -> {
-                val alerts = OpportunityNotificationManager.evaluateAndNotify(
+                val dispatch = OpportunityNotificationManager.evaluateAndNotifyWithFilter(
                     context = applicationContext,
                     analyses = result.stocks,
-                    minScore = settings.minOpportunityScore,
-                    shockAlertsEnabled = settings.shockAlertsEnabled,
-                    shockThresholdPct = settings.shockThresholdPct,
-                    notificationsEnabled = settings.notificationsEnabled,
-                    onlyFavorites = settings.onlyFavoritesAlerts,
-                    favorites = favorites
+                    settings = settings,
+                    favorites = favorites,
+                    cooldowns = cooldowns,
+                    aiRepository = aiRepo,
+                    nowMillis = now
                 )
-                if (alerts.isNotEmpty()) {
-                    prefsRepo.appendAlerts(alerts)
+                if (dispatch.cooldownUpdates.isNotEmpty()) {
+                    prefsRepo.recordAlertCooldowns(dispatch.cooldownUpdates)
                 }
-                prefsRepo.updatePaperPortfolio { portfolio ->
-                    PaperTradingEngine.evaluateAndTrade(portfolio, result.stocks)
+                if (dispatch.events.isNotEmpty()) {
+                    prefsRepo.appendAlerts(dispatch.events)
+                }
+                if (BistMarketHours.isMarketOpen(now)) {
+                    prefsRepo.updatePaperPortfolio { portfolio ->
+                        PaperTradingEngine.evaluateAndTrade(portfolio, result.stocks, now)
+                    }
                 }
                 Result.success()
             }

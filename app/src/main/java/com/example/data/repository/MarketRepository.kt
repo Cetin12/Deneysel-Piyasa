@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import android.util.Log
+import com.example.data.network.BigparaApi
+import com.example.data.network.BigparaLiveQuote
 import com.example.data.network.TradingViewScannerApi
 import com.example.data.network.TvLiveQuote
 import com.example.data.network.TvScanRequest
@@ -28,7 +30,8 @@ sealed interface MarketLoadResult {
     data class Success(
         val stocks: List<StockAnalysis>,
         val failedSymbols: List<String>,
-        val fetchedAtMillis: Long
+        val fetchedAtMillis: Long,
+        val hasFreshTick: Boolean = true
     ) : MarketLoadResult
 
     data class Error(val message: String) : MarketLoadResult
@@ -36,10 +39,14 @@ sealed interface MarketLoadResult {
 
 class MarketRepository(
     private val yahooApi: YahooFinanceApi = YahooFinanceApi.create(),
-    private val tvApi: TradingViewScannerApi = TradingViewScannerApi.create()
+    private val tvApi: TradingViewScannerApi = TradingViewScannerApi.create(),
+    private val bigparaApi: BigparaApi = BigparaApi.create()
 ) {
     private val requestSemaphore = Semaphore(8)
+    private val bigparaSemaphore = Semaphore(6)
     private val candleHistoryCache = ConcurrentHashMap<String, List<Candle>>()
+    private val bigparaQuoteCache = ConcurrentHashMap<String, Pair<BigparaLiveQuote, Long>>()
+    private val previousQuoteSignatures = ConcurrentHashMap<String, Pair<Double, Long>>()
     private var lastHistoryFetchMillis = 0L
 
     suspend fun fetchAllWarrantStocks(
@@ -69,19 +76,37 @@ class MarketRepository(
             }
 
             val tvQuotes = tvQuotesDeferred.await()
+
+            // Secondary free Turkish feed: fetch Bigpara for symbols missing from TradingView
+            // (or all symbols when TradingView fails/is rate-limited).
+            val missingSymbols = universe.filter { it.symbol !in tvQuotes }
+            val bigparaQuotes = if (missingSymbols.isNotEmpty()) {
+                fetchBigparaBatch(missingSymbols)
+            } else {
+                emptyMap()
+            }
+
             val failed = mutableListOf<String>()
             val valid = mutableListOf<StockAnalysis>()
 
             universe.forEach { info ->
                 val tvQuote = tvQuotes[info.symbol]
+                val bpQuote = bigparaQuotes[info.symbol]
                 val cachedCandles = candleHistoryCache[info.symbol].orEmpty()
 
                 val analysis = when {
                     tvQuote != null && cachedCandles.isNotEmpty() -> {
-                        buildMergedAnalysis(info, cachedCandles, tvQuote)
+                        buildMergedAnalysis(
+                            info = info,
+                            historyCandles = cachedCandles,
+                            tvQuote = tvQuote,
+                            bigparaQuote = bpQuote
+                        )
+                    }
+                    bpQuote != null && cachedCandles.isNotEmpty() -> {
+                        buildBigparaMergedAnalysis(info, cachedCandles, bpQuote)
                     }
                     tvQuote != null -> {
-                        // Fast TradingView-only fallback candle if Yahoo history wasn't ready
                         val synthetic = listOf(
                             Candle(
                                 timestampSec = System.currentTimeMillis() / 1000L,
@@ -106,7 +131,29 @@ class MarketRepository(
                             weeklyChangePct = tvQuote.weeklyChangePct,
                             monthlyChangePct = tvQuote.monthlyChangePct,
                             yearlyChangePct = tvQuote.yearlyChangePct,
-                            dataSourceLabel = "TradingView Canlı"
+                            dataSourceLabel = "TradingView • ~15dk"
+                        )
+                    }
+                    bpQuote != null -> {
+                        val synthetic = listOf(
+                            Candle(
+                                timestampSec = System.currentTimeMillis() / 1000L,
+                                open = bpQuote.open,
+                                high = bpQuote.high,
+                                low = bpQuote.low,
+                                close = bpQuote.lastPrice,
+                                volume = bpQuote.volume
+                            )
+                        )
+                        TechnicalAnalyzer.analyze(
+                            info = info,
+                            candles = synthetic,
+                            currentPrice = bpQuote.lastPrice,
+                            previousClose = bpQuote.previousClose,
+                            dayHigh = bpQuote.high,
+                            dayLow = bpQuote.low,
+                            latestVolume = bpQuote.volume,
+                            dataSourceLabel = "Bigpara • ~15dk"
                         )
                     }
                     cachedCandles.isNotEmpty() -> {
@@ -135,13 +182,24 @@ class MarketRepository(
 
             if (valid.isEmpty()) {
                 MarketLoadResult.Error(
-                    "Canlı BIST varant verileri alınamadı. İnternet bağlantınızı kontrol edip yenileyin."
+                    "Ücretsiz BIST veri kaynaklarına (TradingView / Bigpara / Yahoo) ulaşılamadı. İnternet bağlantınızı kontrol edip yenileyin."
                 )
             } else {
+                val isFirstSnapshot = previousQuoteSignatures.isEmpty()
+                var changedCount = 0
+                valid.forEach { stock ->
+                    val nextSig = stock.currentPrice to stock.latestVolume
+                    val prevSig = previousQuoteSignatures[stock.info.symbol]
+                    if (prevSig == null || prevSig.first != nextSig.first || prevSig.second != nextSig.second) {
+                        changedCount++
+                        previousQuoteSignatures[stock.info.symbol] = nextSig
+                    }
+                }
                 MarketLoadResult.Success(
                     stocks = valid.sortedByDescending { it.totalScore },
                     failedSymbols = failed,
-                    fetchedAtMillis = System.currentTimeMillis()
+                    fetchedAtMillis = System.currentTimeMillis(),
+                    hasFreshTick = isFirstSnapshot || changedCount > 0
                 )
             }
         } catch (e: CancellationException) {
@@ -157,7 +215,8 @@ class MarketRepository(
     private fun buildMergedAnalysis(
         info: WarrantStockInfo,
         historyCandles: List<Candle>,
-        tvQuote: TvLiveQuote
+        tvQuote: TvLiveQuote,
+        bigparaQuote: BigparaLiveQuote? = null
     ): StockAnalysis {
         val nowSec = System.currentTimeMillis() / 1000L
         val lastHist = historyCandles.last()
@@ -183,6 +242,11 @@ class MarketRepository(
         } else {
             historyCandles.dropLast(1).lastOrNull()?.close ?: tvQuote.open
         }
+        val sourceLabel = if (bigparaQuote != null) {
+            "TV + Bigpara • ~15dk"
+        } else {
+            "TV + Yahoo • ~15dk"
+        }
         return TechnicalAnalyzer.analyze(
             info = info,
             candles = updatedCandles,
@@ -194,8 +258,89 @@ class MarketRepository(
             weeklyChangePct = tvQuote.weeklyChangePct,
             monthlyChangePct = tvQuote.monthlyChangePct,
             yearlyChangePct = tvQuote.yearlyChangePct,
-            dataSourceLabel = "TradingView Canlı + Yahoo"
+            dataSourceLabel = sourceLabel
         )
+    }
+
+    private fun buildBigparaMergedAnalysis(
+        info: WarrantStockInfo,
+        historyCandles: List<Candle>,
+        bpQuote: BigparaLiveQuote,
+        tvQuote: TvLiveQuote? = null
+    ): StockAnalysis {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val lastHist = historyCandles.last()
+        val updatedCandles = if (nowSec - lastHist.timestampSec > 3600L) {
+            historyCandles + Candle(
+                timestampSec = nowSec,
+                open = bpQuote.open,
+                high = bpQuote.high,
+                low = bpQuote.low,
+                close = bpQuote.lastPrice,
+                volume = bpQuote.volume
+            )
+        } else {
+            historyCandles.dropLast(1) + lastHist.copy(
+                close = bpQuote.lastPrice,
+                high = maxOf(lastHist.high, bpQuote.high),
+                low = minOf(lastHist.low, bpQuote.low),
+                volume = maxOf(lastHist.volume, bpQuote.volume)
+            )
+        }
+        val sourceLabel = if (tvQuote != null) {
+            "Bigpara + TV • ~15dk"
+        } else {
+            "Bigpara + Yahoo • ~15dk"
+        }
+        return TechnicalAnalyzer.analyze(
+            info = info,
+            candles = updatedCandles,
+            currentPrice = bpQuote.lastPrice,
+            previousClose = bpQuote.previousClose,
+            dayHigh = bpQuote.high,
+            dayLow = bpQuote.low,
+            latestVolume = maxOf(bpQuote.volume, lastHist.volume),
+            weeklyChangePct = tvQuote?.weeklyChangePct,
+            monthlyChangePct = tvQuote?.monthlyChangePct,
+            yearlyChangePct = tvQuote?.yearlyChangePct,
+            dataSourceLabel = sourceLabel
+        )
+    }
+
+    private suspend fun fetchBigparaBatch(
+        universe: List<WarrantStockInfo>
+    ): Map<String, BigparaLiveQuote> = coroutineScope {
+        val map = ConcurrentHashMap<String, BigparaLiveQuote>()
+        universe.map { info ->
+            async {
+                bigparaSemaphore.withPermit {
+                    fetchBigparaQuote(info.symbol)?.let { quote ->
+                        map[info.symbol] = quote
+                    }
+                }
+            }
+        }.awaitAll()
+        map
+    }
+
+    private suspend fun fetchBigparaQuote(symbol: String): BigparaLiveQuote? {
+        val now = System.currentTimeMillis()
+        bigparaQuoteCache[symbol]?.let { (cached, cachedAt) ->
+            if (now - cachedAt < 20_000L) return cached
+        }
+        return try {
+            val raw = bigparaApi.getStockQuoteRaw(symbol).use { it.string() }
+            val parsed = BigparaApi.parseQuote(symbol, raw)
+            if (parsed != null) {
+                bigparaQuoteCache[symbol] = parsed to now
+            }
+            parsed
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Bigpara quote failed for $symbol: ${e.message}")
+            null
+        }
     }
 
     private suspend fun fetchTradingViewBatch(
@@ -242,7 +387,7 @@ class MarketRepository(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.w(TAG, "TradingView batch scan failed, falling back to Yahoo Finance: ${e.message}")
+        Log.w(TAG, "TradingView batch scan failed, falling back to Bigpara/Yahoo: ${e.message}")
         emptyMap()
     }
 
@@ -251,14 +396,23 @@ class MarketRepository(
         timeFrame: TimeFrame = TimeFrame.MONTH_3
     ): StockAnalysis? = withContext(Dispatchers.IO) {
         try {
-            val tvMap = fetchTradingViewBatch(listOf(info))
-            val tvQuote = tvMap[info.symbol]
-            val candles = fetchYahooCandles(info, timeFrame)
+            val tvDeferred = async { fetchTradingViewBatch(listOf(info))[info.symbol] }
+            val bpDeferred = async { fetchBigparaQuote(info.symbol) }
+            val candlesDeferred = async { fetchYahooCandles(info, timeFrame) }
 
-            if (candles.isEmpty() && tvQuote == null) return@withContext null
+            val tvQuote = tvDeferred.await()
+            val bpQuote = bpDeferred.await()
+            val candles = candlesDeferred.await()
 
-            if (candles.isNotEmpty() && tvQuote != null && timeFrame != TimeFrame.YEAR_1) {
-                return@withContext buildMergedAnalysis(info, candles, tvQuote)
+            if (candles.isEmpty() && tvQuote == null && bpQuote == null) return@withContext null
+
+            if (candles.isNotEmpty() && timeFrame != TimeFrame.YEAR_1) {
+                if (tvQuote != null) {
+                    return@withContext buildMergedAnalysis(info, candles, tvQuote, bpQuote)
+                }
+                if (bpQuote != null) {
+                    return@withContext buildBigparaMergedAnalysis(info, candles, bpQuote)
+                }
             }
 
             val response = yahooApi.getChart(
@@ -269,14 +423,25 @@ class MarketRepository(
             val result = response.chart?.result?.firstOrNull()
             val meta = result?.meta
             val lastCandle = candles.lastOrNull() ?: return@withContext null
-            val currentPrice = meta?.regularMarketPrice?.takeIf { it > 0.0 } ?: lastCandle.close
-            val previousClose = meta?.chartPreviousClose?.takeIf { it > 0.0 }
+            val currentPrice = bpQuote?.lastPrice?.takeIf { it > 0.0 }
+                ?: tvQuote?.close?.takeIf { it > 0.0 }
+                ?: meta?.regularMarketPrice?.takeIf { it > 0.0 }
+                ?: lastCandle.close
+            val previousClose = bpQuote?.previousClose?.takeIf { it > 0.0 }
+                ?: meta?.chartPreviousClose?.takeIf { it > 0.0 }
                 ?: meta?.previousClose?.takeIf { it > 0.0 }
                 ?: candles.dropLast(1).lastOrNull()?.close
                 ?: lastCandle.open
-            val dayHigh = meta?.regularMarketDayHigh?.takeIf { it > 0.0 } ?: lastCandle.high
-            val dayLow = meta?.regularMarketDayLow?.takeIf { it > 0.0 } ?: lastCandle.low
+            val dayHigh = meta?.regularMarketDayHigh?.takeIf { it > 0.0 } ?: maxOf(lastCandle.high, currentPrice)
+            val dayLow = meta?.regularMarketDayLow?.takeIf { it > 0.0 } ?: minOf(lastCandle.low, currentPrice)
             val latestVol = meta?.regularMarketVolume?.takeIf { it > 0L } ?: lastCandle.volume
+
+            val sourceLabel = when {
+                bpQuote != null && tvQuote != null -> "Bigpara + TV • ~15dk"
+                bpQuote != null -> "Bigpara + Yahoo • ~15dk"
+                tvQuote != null -> "TV + Yahoo • ~15dk"
+                else -> "Yahoo • ~15dk"
+            }
 
             TechnicalAnalyzer.analyze(
                 info = info,
@@ -289,7 +454,7 @@ class MarketRepository(
                 weeklyChangePct = tvQuote?.weeklyChangePct,
                 monthlyChangePct = tvQuote?.monthlyChangePct,
                 yearlyChangePct = tvQuote?.yearlyChangePct,
-                dataSourceLabel = "Yahoo Canlı"
+                dataSourceLabel = sourceLabel
             )
         } catch (e: CancellationException) {
             throw e

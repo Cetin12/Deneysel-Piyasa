@@ -68,6 +68,7 @@ import com.example.domain.model.SortOption
 import com.example.domain.model.StockAnalysis
 import com.example.domain.model.StockSector
 import com.example.domain.model.WarrantDirection
+import com.example.domain.util.BistMarketHours
 import com.example.ui.FilterState
 import com.example.ui.MarketUiState
 import com.example.ui.components.MiniSparklineChart
@@ -117,19 +118,22 @@ fun RadarScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val isMarketOpen = remember { BistMarketHours.isMarketOpen() }
+                    val statusColor = if (isMarketOpen) fc.bullish else fc.neutral
+                    val sessionBadge = remember { BistMarketHours.shortBadge() }
                     Box(
                         modifier = Modifier
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(fc.bullish)
+                            .background(statusColor)
                     )
                     val readyTime = (marketState as? MarketUiState.Ready)?.let {
                         " • ${timeFmt.format(Date(it.lastUpdatedMillis))}"
                     }.orEmpty()
                     Text(
-                        text = "CANLI BIST VARANT & VİOP$readyTime",
+                        text = "$sessionBadge • ~15dk$readyTime",
                         style = MaterialTheme.typography.labelSmall,
-                        color = fc.bullish,
+                        color = statusColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
