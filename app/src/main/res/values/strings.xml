@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Varant Radar</string>
+    <string name="nav_radar">Radar</string>
+    <string name="nav_otopilot">Otopilot</string>
+    <string name="nav_ai_market">AI Karar</string>
+    <string name="nav_alerts">Bildirimler</string>
+    <string name="live_data_label">CANLI • ÜCRETSİZ BIST VERİSİ</string>
+    <string name="disclaimer_text">Bilgilendirme amaçlı teknik analiz ve yapay zeka yorumudur; yatırım tavsiyesi veya alım-satım aracılığı değildir.</string>
+    <string name="notification_channel_name">Fırsat Alım Bildirimleri</string>
+    <string name="notification_channel_desc">Varantlı hisselerde yüksek alım fırsatı skoru oluştuğunda anlık bildirim gönderir.</string>
+    <string name="error_network_generic">Canlı piyasa verisi alınamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.</string>
+</resources>
